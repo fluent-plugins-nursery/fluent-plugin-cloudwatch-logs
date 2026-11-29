@@ -1375,15 +1375,26 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       [
         requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
         requests.count {|r| r[:operation_name] == :put_log_events },
+        d.logs,
       ]
     end
 
     data("kept in the record", false)
     data("removed from the record", true)
     def test_non_string_tags_are_sent_as_strings(remove)
-      created, puts = run_with_record_tags({"team" => "web", "cost_center" => 1234, "enabled" => true}, remove: remove)
-      assert_equal([{"team" => "web", "cost_center" => "1234", "enabled" => "true"}], created)
+      created, puts = run_with_record_tags({"team" => "web", "cost_center" => 1234, "enabled" => true, 42 => "answer"}, remove: remove)
+      assert_equal([{"team" => "web", "cost_center" => "1234", "enabled" => "true", "42" => "answer"}], created)
       assert_equal(1, puts)
+    end
+
+    data("object value", {"team" => {"name" => "web"}})
+    data("array value", {"team" => ["web", "api"]})
+    data("null key", {nil => "web"})
+    def test_tags_that_are_not_scalars_still_fail_before_the_request(tags)
+      created, puts, logs = run_with_record_tags(tags)
+      assert_equal([], created)
+      assert_equal(0, puts)
+      assert(logs.any? {|log| log.include?("error_class=ArgumentError") })
     end
   end
 
