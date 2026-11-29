@@ -378,6 +378,9 @@ module Fluent::Plugin
         template = template.gsub(CHUNK_KEY_PLACEHOLDER_PATTERN) do |matched|
           key = $1
           next matched if key == "tag" || key == "chunk_id"
+          if tag && !@chunk_keys.include?(key)
+            key = key.gsub(NAME_PLACEHOLDER_TOKEN_PATTERN) { values[$1.to_i] }
+          end
           unless @chunk_keys.include?(key)
             log.warn "chunk key placeholder '#{key}' not replaced. template:#{str}"
             next ""

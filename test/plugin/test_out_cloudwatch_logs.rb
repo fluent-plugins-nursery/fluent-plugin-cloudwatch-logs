@@ -1323,6 +1323,17 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       assert_equal([["/aws.lambda//var/log", "2026-lambda"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
     end
 
+    data("whole name" => ["${dest_${tag[-1]}}", "frontend"],
+         "with a prefix" => ["s-${dest_${tag[-1]}}", "s-frontend"])
+    def test_tag_part_in_chunk_key_name(data)
+      template, stream = data
+      requests, logs = run_with({"log_group_name" => "group", "log_stream_name" => template}, "tag,dest_web",
+                                [{"dest_web" => "frontend", "message" => "message1"}], tag: "app.web")
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["group", stream]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      assert_false(logs.any? {|log| log.include?("not replaced") }, logs.join)
+    end
+
     data("a tag that looks like a path" => ["/aws/lambda/foo", "/aws/lambda/foo-"],
          "a tag that does not" => ["app.web", "app.web-"])
     def test_tag_index_out_of_range_is_removed(data)
