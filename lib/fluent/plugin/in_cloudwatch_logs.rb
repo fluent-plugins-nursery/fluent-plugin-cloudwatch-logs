@@ -243,7 +243,9 @@ module Fluent::Plugin
         # emits none of its records and goes to the error stream once.
         parsed = []
         begin
-          @parser.parse(event.message) {|time,record| parsed << [time, record] }
+          # The parser yields nil when the message does not match, for
+          # example a regexp that does not match the line.
+          @parser.parse(event.message) {|time,record| parsed << [time, record] unless record.nil? }
         rescue => error
           # An error here would end the runner thread and the whole worker,
           # e.g. a time that does not match time_format.
@@ -252,9 +254,6 @@ module Fluent::Plugin
           return
         end
         parsed.each {|time,record|
-          # The parser yields nil when the message does not match, for
-          # example a regexp that does not match the line.
-          next if record.nil?
           # The parser gives a nil time when the message has no time and
           # estimate_current_event is false, so use the time of the event.
           time ||= Fluent::EventTime.new(event.timestamp / 1000)
