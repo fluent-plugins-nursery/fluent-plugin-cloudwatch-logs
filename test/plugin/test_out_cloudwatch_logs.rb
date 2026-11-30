@@ -1366,6 +1366,9 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
         log_stream_name test_stream
         log_group_aws_tags_key tags
         remove_log_group_aws_tags_key #{remove}
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
       EOC
       d.instance.instance_variable_set(:@logs, client)
       d.run(default_tag: "test") do
