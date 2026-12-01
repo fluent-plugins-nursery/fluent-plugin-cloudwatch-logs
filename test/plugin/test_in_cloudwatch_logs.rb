@@ -633,6 +633,29 @@ class CloudwatchLogsInputTest < Test::Unit::TestCase
       assert_equal(["test", (time_ms / 1000), { "cloudwatch" => "logs2" }], events[1])
     end
 
+    data("plain", "")
+    data("add_log_group_name", "add_log_group_name true")
+    data("include_metadata", "include_metadata true")
+    test "send a JSON message that is not an object to the error stream" do |option|
+      time_ms = (Time.now.to_f * 1000).floor
+      log_stream = Aws::CloudWatchLogs::Types::LogStream.new(log_stream_name: "stream_name")
+      @client.stub_responses(:describe_log_streams, { log_streams: [log_stream], next_token: nil })
+      messages = ["null", "42", "[1,2]", '"text"', { cloudwatch: "logs1" }.to_json]
+      cloudwatch_logs_events = messages.map do |message|
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: message, ingestion_time: time_ms)
+      end
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(default_config + option)
+      d.run(expect_emits: 1, timeout: 5)
+
+      assert_equal([["test", (time_ms / 1000), "logs1"]], d.events.map {|tag, time, record| [tag, time, record["cloudwatch"]] })
+      assert_equal(["null", "42", "[1,2]", '"text"'], d.error_events.map {|_tag, _time, record| record["message"] })
+    end
+
     test "emit with metadata of the matched log group when use_log_group_name_prefix is true" do
       time_ms = (Time.now.to_f * 1000).floor
       log_group = Aws::CloudWatchLogs::Types::LogGroup.new(log_group_name: "app-prod")
@@ -659,6 +682,192 @@ class CloudwatchLogsInputTest < Test::Unit::TestCase
         "metadata" => { "log_stream_name" => "stream_name", "log_group_name" => "app-prod" },
       }
       assert_equal(["test", (time_ms / 1000), expected_record], d.events[0])
+    end
+
+    data("json", "")
+    data("parser", "<parse>\n@type json\n</parse>")
+    test "give each event its own metadata" do |parse|
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = (1..3).map do |i|
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: { n: i }.to_json, ingestion_time: time_ms)
+      end
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name group
+        log_stream_name stream
+        include_metadata true
+        fetch_interval 1
+        region us-east-1
+        #{parse}
+      EOC
+      d.run(expect_emits: 3, timeout: 5)
+
+      records = d.events.map {|_tag, _time, record| record }
+      assert_equal(3, records.size)
+      # What a filter such as record_transformer does to one event
+      records[0]["metadata"].delete("log_stream_name")
+      assert_equal(["stream", "stream"], records[1..].map {|record| record["metadata"]["log_stream_name"] })
+    end
+
+    test "emit with the event timestamp when the parser gives no time" do
+      time_ms = 1763000000123
+      cloudwatch_logs_events = [
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: "level=info msg=x", ingestion_time: time_ms),
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms + 2000, message: "level=info msg=y", ingestion_time: time_ms),
+      ]
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name group
+        log_stream_name stream
+        fetch_interval 1
+        region us-east-1
+        <parse>
+          @type regexp
+          expression /^level=(?<level>\\w+) msg=(?<msg>.*)$/
+          estimate_current_event false
+        </parse>
+      EOC
+      d.run(expect_emits: 2, timeout: 5)
+
+      assert_equal([
+        ["test", 1763000000, { "level" => "info", "msg" => "x" }],
+        ["test", 1763000002, { "level" => "info", "msg" => "y" }],
+      ], d.events)
+      d.events.each {|_tag, time, _record| assert_instance_of(Fluent::EventTime, time) }
+    end
+
+    test "send a message the parser rejects to the error stream and emit the next one" do
+      time_ms = 1763000000123
+      cloudwatch_logs_events = [
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: "time=bad level=info msg=x", ingestion_time: time_ms),
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: "time=2026-11-13 level=info msg=ok", ingestion_time: time_ms),
+      ]
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name group
+        log_stream_name stream
+        fetch_interval 1
+        region us-east-1
+        <parse>
+          @type regexp
+          expression /^time=(?<time>\\S+) level=(?<level>\\w+) msg=(?<msg>.*)$/
+          time_key time
+          time_format %Y-%m-%d
+        </parse>
+      EOC
+      d.run(expect_emits: 1, timeout: 5)
+
+      assert_equal([{ "level" => "info", "msg" => "ok" }], d.events.map {|_tag, _time, record| record })
+      assert_equal(["time=bad level=info msg=x"], d.error_events.map {|_tag, _time, record| record["message"] })
+      assert_instance_of(Fluent::Plugin::Parser::ParserError, d.error_events[0][3])
+    end
+
+    test "send a message to the error stream without emitting a part of it when the parser fails in the middle" do
+      time_ms = 1763000000123
+      cloudwatch_logs_events = [
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: '[{"time":"2026-11-13","a":1},{"time":"bad","a":2}]', ingestion_time: time_ms),
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: '{"time":"2026-11-14","a":3}', ingestion_time: time_ms),
+      ]
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name group
+        log_stream_name stream
+        fetch_interval 1
+        region us-east-1
+        <parse>
+          @type json
+          time_key time
+          time_format %Y-%m-%d
+        </parse>
+      EOC
+      d.run(expect_emits: 1, timeout: 5)
+
+      assert_equal([{ "a" => 3 }], d.events.map {|_tag, _time, record| record })
+      assert_equal([cloudwatch_logs_events[0].message], d.error_events.map {|_tag, _time, record| record["message"] })
+    end
+
+    data("JSON::ParserError", [JSON::ParserError, ""])
+    data("RuntimeError", [RuntimeError, ""])
+    data("JSON::ParserError with <parse>", [JSON::ParserError, "<parse>\n@type json\njson_parser json\n</parse>"])
+    data("RuntimeError with <parse>", [RuntimeError, "<parse>\n@type json\njson_parser json\n</parse>"])
+    test "log an error raised back by an output and emit the next event" do |(error_class, parse)|
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = [
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: { cloudwatch: "logs1" }.to_json, ingestion_time: time_ms),
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: { cloudwatch: "logs2" }.to_json, ingestion_time: time_ms),
+      ]
+      @client.stub_responses(:get_log_events, [
+        { events: cloudwatch_logs_events, next_forward_token: nil },
+        { events: [], next_forward_token: nil }
+      ])
+
+      d = create_driver(default_config + parse)
+      router = d.instance.router
+      original_emit = router.method(:emit)
+      stub(router).emit do |tag, time, record|
+        raise error_class, "raised by the output" if record["cloudwatch"] == "logs1"
+        original_emit.call(tag, time, record)
+      end
+      d.run(expect_emits: 1, timeout: 5)
+
+      assert_equal(["logs2"], d.events.map {|_tag, _time, record| record["cloudwatch"] })
+      assert_equal([], d.error_events)
+      assert(d.logs.any? {|log| log.include?("failed to emit an event") && log.include?("raised by the output") })
+      assert(d.logs.none? {|log| log.include?("Invalid JSON") })
+    end
+
+    data("plain", "")
+    data("add_log_group_name", "add_log_group_name true")
+    data("include_metadata", "include_metadata true")
+    test "skip a message that the parser cannot parse" do |option|
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = [
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: "not matching"),
+        Aws::CloudWatchLogs::Types::OutputLogEvent.new(timestamp: time_ms, message: "level=info msg=ok"),
+      ]
+      @client.stub_responses(:get_log_events, { events: cloudwatch_logs_events, next_forward_token: nil })
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name group
+        log_stream_name stream
+        fetch_interval 1
+        region us-east-1
+        #{option}
+        <parse>
+          @type regexp
+          expression /^level=(?<level>\\w+) msg=(?<msg>.*)$/
+        </parse>
+      EOC
+      d.run(expect_emits: 1, timeout: 5)
+
+      assert_equal([["test", {"level" => "info", "msg" => "ok"}]], d.events.first(1).map {|tag, _time, record| [tag, record.slice("level", "msg")] })
+      assert_equal([], d.error_events)
     end
 
     test "emit with aws_timestamp" do

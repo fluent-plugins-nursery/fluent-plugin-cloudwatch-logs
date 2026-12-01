@@ -1165,6 +1165,12 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       assert_equal([["group-app1", {"app1" => "true"}], ["group-app2", {"app2" => "true"}]], created)
     end
 
+    def test_non_string_values_are_sent_as_strings
+      created = run_with_tags('{"cost": 100, "enabled": true, "ratio": 0.5}')
+      tags = {"cost" => "100", "enabled" => "true", "ratio" => "0.5"}
+      assert_equal([["group-app1", tags], ["group-app2", tags]], created)
+    end
+
     def test_tags_are_not_resolved_for_an_existing_group
       client = stubbed_client
       client.stub_responses(:describe_log_groups, ->(context) {
@@ -1182,6 +1188,8 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       }, [Fluent::Config::Element.new('buffer', 'group', {'@type' => 'memory'}, [])])
       d = create_driver(conf)
       d.instance.instance_variable_set(:@logs, client)
+      stub.proxy(d.instance).extract_name_placeholders
+      dont_allow(d.instance).extract_name_placeholders("${group}", anything)
       d.run(default_tag: "test") do
         d.feed(event_time, {"group" => "/aws/lambda/foo", "message" => "message1"})
       end
@@ -1210,12 +1218,278 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       }, [Fluent::Config::Element.new('buffer', 'source', {'@type' => 'memory'}, [])])
       d = create_driver(conf)
       d.instance.instance_variable_set(:@logs, client)
+      stub.proxy(d.instance).extract_name_placeholders
+      dont_allow(d.instance).extract_name_placeholders("${source}", anything)
       d.run(default_tag: "test") do
         d.feed(event_time, {"group" => "missing", "source" => "/path", "message" => "message1"})
         d.feed(event_time, {"group" => "present", "source" => "/path", "message" => "message2"})
       end
       put_requests = client.api_requests.select {|r| r[:operation_name] == :put_log_events }
       assert_equal(["present"], put_requests.map {|r| r[:params][:log_group_name] })
+    end
+  end
+
+  sub_test_case "placeholder values that look like paths" do
+    def run_with(params, buffer_keys, records, tag: "test")
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      conf = Fluent::Config::Element.new('ROOT', '', {
+        "@type" => "cloudwatch_logs",
+        "region" => "us-east-1",
+        "aws_key_id" => "test_id",
+        "aws_sec_key" => "test_key",
+        "auto_create_stream" => true,
+      }.merge(params), [Fluent::Config::Element.new('buffer', buffer_keys, {'@type' => 'memory', 'timekey' => 3600}, [])])
+      d = create_driver(conf)
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: tag) do
+        records.each {|record| d.feed(event_time("2026-06-01 12:00:00 UTC"), record) }
+      end
+      [client.api_requests, d.logs]
+    end
+
+    def test_log_group_and_stream_names
+      requests, logs = run_with({"log_group_name" => "${group}", "log_stream_name" => "${stream}"}, "group,stream",
+                                [{"group" => "/aws/lambda/foo", "stream" => "/var/log/app.log", "message" => "message1"}])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["/aws/lambda/foo", "/var/log/app.log"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      assert_false(logs.any? {|log| log.include?("Invalid path component") })
+    end
+
+    def test_with_tag_and_time_placeholders
+      requests, _logs = run_with({"log_group_name" => "${group}/${tag}", "log_stream_name" => "%Y-${stream}"}, "tag,time,group,stream",
+                                 [{"group" => "/aws/lambda/foo", "stream" => "../app", "message" => "message1"}])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["/aws/lambda/foo/test", "2026-../app"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+    end
+
+    data("%" => ["100%${stream}", "abc", "100%abc"],
+         "%-" => ["100%-${stream}", "abc", "100%-abc"],
+         "%0" => ["100%0${stream}", "abc", "100%0abc"],
+         "% in the value" => ["${stream}", "100%c", "100%c"])
+    def test_percent_before_a_placeholder_with_time_key(data)
+      template, stream, expected = data
+      requests, _logs = run_with({"log_group_name" => "g", "log_stream_name" => template}, "time,stream",
+                                 [{"stream" => stream, "message" => "message1"}])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([expected], put_requests.map {|r| r[:params][:log_stream_name] })
+    end
+
+    data("with the field" => {"chunk_id" => "from-record", "message" => "message1"},
+         "without the field" => {"message" => "message1"})
+    def test_chunk_id_chunk_key_is_the_unique_id(record)
+      requests, _logs = run_with({"log_group_name" => "g", "log_stream_name" => "s-${chunk_id}"}, "chunk_id", [record])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      names = put_requests.map {|r| r[:params][:log_stream_name] }
+      assert_equal(1, names.size)
+      assert_match(/\As-\h{32}\z/, names.first)
+    end
+
+    def test_unknown_placeholder_warning_shows_the_configured_template
+      requests, logs = run_with({"log_group_name" => "${group}${unknown}", "log_stream_name" => "s"}, "group",
+                                [{"group" => "/aws/lambda/foo", "message" => "message1"}])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal(["/aws/lambda/foo"], put_requests.map {|r| r[:params][:log_group_name] })
+      assert_true(logs.any? {|log| log.include?("chunk key placeholder 'unknown' not replaced. template:${group}${unknown}") })
+      assert_false(logs.any? {|log| log.include?("cloudwatch_logs_chunk_key") })
+    end
+
+    def test_tag_placeholder_without_tag_chunk_key_warns_with_the_configured_template
+      requests, logs = run_with({"log_group_name" => "${tag}-${group}", "log_stream_name" => "s"}, "group",
+                                [{"group" => "app", "message" => "message1"}])
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal(["${tag}-app"], put_requests.map {|r| r[:params][:log_group_name] })
+      warnings = logs.select {|log| log.include?("chunk key placeholder 'tag' not replaced") }
+      assert_true(warnings.any?, logs.join)
+      assert_true(warnings.all? {|log| log.include?("template:${tag}-${group}") }, warnings.join)
+      assert_false(logs.any? {|log| log.include?("cloudwatch_logs_chunk_key") }, logs.join)
+    end
+
+    def test_tag_placeholder_used_twice_warns_once
+      _requests, logs = run_with({"log_group_name" => "${tag}-${tag}-${group}", "log_stream_name" => "s"}, "group",
+                                 [{"group" => "app", "message" => "message1"}])
+      warnings = logs.select {|log| log.include?("chunk key placeholder 'tag' not replaced") }
+      assert_equal(1, warnings.size, logs.join)
+    end
+
+    def test_chunk_id_warning_with_tag_placeholder_shows_the_configured_template
+      _requests, logs = run_with({"log_group_name" => "g", "log_stream_name" => "${tag}-${chunk_id}-${chunk_id}"}, "group",
+                                 [{"group" => "app", "message" => "message1"}])
+      warnings = logs.select {|log| log.include?("chunk key placeholder 'chunk_id' not replaced") }
+      assert_true(warnings.any?, logs.join)
+      assert_true(warnings.all? {|log| log.include?("template:${tag}-${chunk_id}-${chunk_id}") }, warnings.join)
+    end
+
+    data("${tag}" => [{"log_group_name" => "${tag}", "log_stream_name" => "stream"}, "/aws/lambda/foo", "stream"],
+         "${tag} in the stream" => [{"log_group_name" => "group", "log_stream_name" => "${tag}"}, "group", "/aws/lambda/foo"],
+         "${tag[n]}" => [{"log_group_name" => "${tag[0]}-${tag[-1]}", "log_stream_name" => "stream"}, "/aws/lambda/foo-/aws/lambda/foo", "stream"])
+    def test_tag_that_looks_like_a_path(data)
+      params, group, stream = data
+      requests, logs = run_with(params, "tag", [{"message" => "message1"}], tag: "/aws/lambda/foo")
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([[group, stream]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      assert_false(logs.any? {|log| log.include?("Invalid path component") }, logs.join)
+    end
+
+    data("absolute path" => "/aws.lambda.foo",
+         "Windows drive" => "c:app.lambda.foo")
+    def test_tag_parts_that_look_like_paths(tag)
+      requests, logs = run_with({"log_group_name" => "/app/${tag[1]}", "log_stream_name" => "${tag[-1]}",
+                                 "log_group_aws_tags" => '{"Source": "${tag}"}'}, "tag",
+                                [{"message" => "message1"}], tag: tag)
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["/app/lambda", "foo"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      create_requests = requests.select {|r| r[:operation_name] == :create_log_group }
+      assert_equal([{"Source" => tag}], create_requests.map {|r| r[:params][:tags] })
+      assert_false(logs.any? {|log| log.include?("Invalid path component") }, logs.join)
+    end
+
+    def test_tag_with_time_and_chunk_key_placeholders
+      requests, _logs = run_with({"log_group_name" => "${tag}/${group}", "log_stream_name" => "%Y-${tag[1]}"}, "tag,time,group",
+                                 [{"group" => "/var/log", "message" => "message1"}], tag: "/aws.lambda")
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["/aws.lambda//var/log", "2026-lambda"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+    end
+
+    data("whole name" => ["${dest_${tag[-1]}}", "frontend"],
+         "with a prefix" => ["s-${dest_${tag[-1]}}", "s-frontend"])
+    def test_tag_part_in_chunk_key_name(data)
+      template, stream = data
+      requests, logs = run_with({"log_group_name" => "group", "log_stream_name" => template}, "tag,dest_web",
+                                [{"dest_web" => "frontend", "message" => "message1"}], tag: "app.web")
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["group", stream]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      assert_false(logs.any? {|log| log.include?("not replaced") }, logs.join)
+    end
+
+    data("a tag that looks like a path" => ["/aws/lambda/foo", "/aws/lambda/foo-"],
+         "a tag that does not" => ["app.web", "app.web-"])
+    def test_tag_index_out_of_range_is_removed(data)
+      tag, group = data
+      requests, logs = run_with({"log_group_name" => "${tag}-${tag[5]}", "log_stream_name" => "stream"}, "tag",
+                                [{"message" => "message1"}], tag: tag)
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([group], put_requests.map {|r| r[:params][:log_group_name] })
+      assert_false(logs.any? {|log| log.include?("not replaced") }, logs.join)
+    end
+
+    def test_tag_with_invalid_utf8_and_names_without_tag
+      requests, logs = run_with({"log_group_name" => "group", "log_stream_name" => "stream"}, "tag",
+                                [{"message" => "message1"}], tag: "app.\xFF")
+      put_requests = requests.select {|r| r[:operation_name] == :put_log_events }
+      assert_equal([["group", "stream"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
+      assert_false(logs.any? {|log| log.include?("invalid byte sequence") }, logs.join)
+    end
+
+    def test_log_group_aws_tags_value_with_slash
+      requests, _logs = run_with({"log_group_name_key" => "group", "log_stream_name" => "stream", "log_group_aws_tags" => '{"LogGroup": "${group}"}'}, "group",
+                                 [{"group" => "/aws/lambda/foo", "message" => "message1"}])
+      created = requests.select {|r| r[:operation_name] == :create_log_group }
+      assert_equal([["/aws/lambda/foo", {"LogGroup" => "/aws/lambda/foo"}]], created.map {|r| r[:params].values_at(:log_group_name, :tags) })
+    end
+  end
+
+  sub_test_case "retention_in_days_key" do
+    def run_with_retention(value)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_group_name test_group
+        log_stream_name test_stream
+        retention_in_days_key retention
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: "test") do
+        d.feed(event_time, {"retention" => value, "message" => "message1"})
+      end
+      requests = client.api_requests
+      [
+        requests.select {|r| r[:operation_name] == :put_retention_policy }.map {|r| r[:params][:retention_in_days] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+        d.logs,
+      ]
+    end
+
+    data("integer", [7, [7]])
+    data("string", ["7", [7]])
+    def test_retention_is_sent_as_integer(data)
+      value, expected = data
+      retentions, puts, _ = run_with_retention(value)
+      assert_equal(expected, retentions)
+      assert_equal(1, puts)
+    end
+
+    data("not a number", "a week")
+    data("float string", "7.5")
+    data("hash", {"days" => 7})
+    def test_invalid_retention_is_skipped(value)
+      retentions, puts, logs = run_with_retention(value)
+      assert_equal([], retentions)
+      assert_equal(1, puts)
+      assert(logs.any? {|log| log.include?("failed to set retention policy for Log group 'test_group'") && log.include?("(retention_in_days=#{value.inspect})") })
+    end
+  end
+
+  sub_test_case "log_group_aws_tags_key" do
+    def run_with_record_tags(tags, remove: false)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_group_name test_group
+        log_stream_name test_stream
+        log_group_aws_tags_key tags
+        remove_log_group_aws_tags_key #{remove}
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: "test") do
+        d.feed(event_time, {"tags" => tags, "message" => "message1"})
+      end
+      requests = client.api_requests
+      [
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+        d.logs,
+      ]
+    end
+
+    data("kept in the record", false)
+    data("removed from the record", true)
+    def test_non_string_tags_are_sent_as_strings(remove)
+      created, puts = run_with_record_tags({"team" => "web", "cost_center" => 1234, "enabled" => true, 42 => "answer"}, remove: remove)
+      assert_equal([{"team" => "web", "cost_center" => "1234", "enabled" => "true", "42" => "answer"}], created)
+      assert_equal(1, puts)
+    end
+
+    data("object value", {"team" => {"name" => "web"}})
+    data("array value", {"team" => ["web", "api"]})
+    data("null key", {nil => "web"})
+    def test_tags_that_are_not_scalars_still_fail_before_the_request(tags)
+      created, puts, logs = run_with_record_tags(tags)
+      assert_equal([], created)
+      assert_equal(0, puts)
+      assert(logs.any? {|log| log.include?("error_class=ArgumentError") })
     end
   end
 

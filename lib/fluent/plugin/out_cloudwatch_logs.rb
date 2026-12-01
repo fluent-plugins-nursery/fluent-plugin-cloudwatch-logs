@@ -96,6 +96,10 @@ module Fluent::Plugin
         raise Fluent::ConfigError, "Set only one of retention_in_days, retention_in_days_key"
       end
 
+      # A JSON number or boolean in log_group_aws_tags stays a non-String, but
+      # extract_placeholders and the CreateLogGroup tags only accept Strings.
+      @log_group_aws_tags = @log_group_aws_tags&.to_h {|k, v| [k.to_s, v.to_s] }
+
       formatter_conf = conf.elements('format').first
       @formatter_proc = unless formatter_conf
                           unless @message_keys.empty?
@@ -187,8 +191,8 @@ module Fluent::Plugin
     end
 
     def write(chunk)
-      log_group_name = extract_placeholders(@log_group_name, chunk) if @log_group_name
-      log_stream_name = extract_placeholders(@log_stream_name, chunk) if @log_stream_name
+      log_group_name = extract_name_placeholders(@log_group_name, chunk) if @log_group_name
+      log_stream_name = extract_name_placeholders(@log_stream_name, chunk) if @log_stream_name
 
       queue = Thread::Queue.new
 
@@ -260,7 +264,7 @@ module Fluent::Plugin
           record = rs[0][2]
 
           awstags = @log_group_aws_tags&.each_with_object({}) {|(k, v), tags|
-            tags[extract_placeholders(k, chunk)] = extract_placeholders(v, chunk)
+            tags[extract_name_placeholders(k, chunk)] = extract_name_placeholders(v, chunk)
           } if @auto_create_stream
           unless @log_group_aws_tags_key.nil?
             if @remove_log_group_aws_tags_key
@@ -268,6 +272,10 @@ module Fluent::Plugin
             else
               awstags = record[@log_group_aws_tags_key]
             end
+            # CreateLogGroup only accepts String tags, as for log_group_aws_tags.
+            # Convert numbers and booleans only. aws-sdk still rejects objects,
+            # arrays and nil keys before the request.
+            awstags = awstags.to_h {|k, v| [k, v].map {|x| x.is_a?(Numeric) || x == true || x == false ? x.to_s : x } } if awstags.is_a?(Hash)
           end
 
           retention_in_days = @retention_in_days
@@ -346,6 +354,61 @@ module Fluent::Plugin
     end
 
     private
+
+    # The token starts with "$", so a "%" right before a placeholder stays an
+    # unknown strftime directive, as it does with "${".
+    NAME_PLACEHOLDER_TOKEN = "$__cloudwatch_logs_chunk_key_%d__"
+    NAME_PLACEHOLDER_TOKEN_PATTERN = Regexp.new(Regexp.escape(NAME_PLACEHOLDER_TOKEN).sub("%d") { '(\d+)' })
+
+    # Since Fluentd 1.19.3, extract_placeholders raises UnrecoverableError
+    # when a chunk key value looks like an absolute or parent file path, such
+    # as "/aws/lambda/foo". That check is for file outputs: log group and
+    # stream names often start with "/". So the chunk key values are put in
+    # after extract_placeholders, and only ${chunk_id} and the time format are
+    # left to it. The same check applies to the tag in ${tag} and ${tag[n]}.
+    def extract_name_placeholders(str, chunk)
+      variables = chunk.metadata.variables
+      tag = chunk.metadata.tag if @chunk_key_tag && CHUNK_TAG_PLACEHOLDER_PATTERN.match?(str)
+      return extract_placeholders(str, chunk) if tag.nil? && (variables.nil? || variables.empty?)
+
+      values = []
+      template = str
+      if tag
+        tag_values = {"${tag}" => tag}
+        tag_parts = tag.split(".")
+        tag_parts.each_with_index do |part, i|
+          tag_values["${tag[#{i}]}"] = part
+          tag_values["${tag[#{i - tag_parts.size}]}"] = part
+        end
+        template = template.gsub(CHUNK_TAG_PLACEHOLDER_PATTERN) do |matched|
+          # Fluentd replaces an index out of range with an empty string.
+          values << tag_values.fetch(matched, "")
+          NAME_PLACEHOLDER_TOKEN % (values.size - 1)
+        end
+      end
+      if variables && !variables.empty?
+        template = template.gsub(CHUNK_KEY_PLACEHOLDER_PATTERN) do |matched|
+          key = $1
+          next matched if key == "tag" || key == "chunk_id"
+          if tag && !@chunk_keys.include?(key)
+            key = key.gsub(NAME_PLACEHOLDER_TOKEN_PATTERN) { values[$1.to_i] }
+          end
+          unless @chunk_keys.include?(key)
+            log.warn "chunk key placeholder '#{key}' not replaced. template:#{str}"
+            next ""
+          end
+          values << variables[key.to_sym].to_s
+          NAME_PLACEHOLDER_TOKEN % (values.size - 1)
+        end
+      end
+      if !@chunk_key_tag && !values.empty? && template.include?("${tag}")
+        # Fluentd keeps ${tag} and warns once with the template it was given,
+        # which has the tokens. Keep it here and warn with the configured one.
+        log.warn "chunk key placeholder 'tag' not replaced. template:#{str}"
+        template = template.gsub("${tag}") { values << "${tag}"; NAME_PLACEHOLDER_TOKEN % (values.size - 1) }
+      end
+      extract_placeholders(template, chunk).gsub(NAME_PLACEHOLDER_TOKEN_PATTERN) { values[$1.to_i] }
+    end
 
     def drop_empty_record(record)
       new_record = record.dup
@@ -526,6 +589,10 @@ module Fluent::Plugin
         })
       rescue Aws::CloudWatchLogs::Errors::InvalidParameterException => error
         log.warn "failed to set retention policy for Log group '#{group_name}' with error #{error.backtrace}"
+      rescue ArgumentError => error
+        # ArgumentError comes from the SDK parameter validation, e.g. a
+        # retention_in_days_key value that is not a number.
+        log.warn "failed to set retention policy for Log group '#{group_name}' with error #{error.message} (retention_in_days=#{retention_in_days.inspect})"
       end
     end
 
