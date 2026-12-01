@@ -264,6 +264,10 @@ module Fluent::Plugin
             else
               awstags = record[@log_group_aws_tags_key]
             end
+            # CreateLogGroup only accepts String tags, as for log_group_aws_tags.
+            # Convert numbers and booleans only. aws-sdk still rejects objects,
+            # arrays and nil keys before the request.
+            awstags = awstags.to_h {|k, v| [k, v].map {|x| x.is_a?(Numeric) || x == true || x == false ? x.to_s : x } } if awstags.is_a?(Hash)
           end
 
           retention_in_days = @retention_in_days
