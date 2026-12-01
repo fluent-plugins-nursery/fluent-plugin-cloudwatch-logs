@@ -571,7 +571,28 @@ module Fluent::Plugin
 
     def create_log_group(group_name, log_group_aws_tags = nil, retention_in_days = nil)
       begin
-        @logs.create_log_group(log_group_name: group_name, tags: log_group_aws_tags)
+        begin
+          @logs.create_log_group(log_group_name: group_name, tags: log_group_aws_tags)
+        rescue Aws::CloudWatchLogs::Errors::InvalidParameterException, ArgumentError => error
+          # The tags may be what the service or the SDK rejects, and a chunk
+          # that keeps failing blocks the buffer queue behind it. The error may
+          # also be unrelated to the tags, in which case the call below fails
+          # the same way and is raised.
+          raise if log_group_aws_tags.nil? || (log_group_aws_tags.is_a?(Hash) && log_group_aws_tags.empty?)
+          log.warn "failed to create log group '#{group_name}' with tags, retrying without tags", error_class: error.class.to_s, error: error.message, tags: log_group_aws_tags
+          begin
+            @logs.create_log_group(log_group_name: group_name)
+          rescue Aws::CloudWatchLogs::Errors::ResourceAlreadyExistsException
+            raise
+          rescue StandardError => untagged_error
+            raise unless error.is_a?(ArgumentError)
+            log.warn "failed to create log group '#{group_name}' without tags", error_class: untagged_error.class.to_s, error: untagged_error.message
+            # ArgumentError is unrecoverable for Fluentd, so only this chunk is
+            # backed up. Raise it instead of an error that would be retried and
+            # block the buffer queue.
+            raise error
+          end
+        end
         unless retention_in_days.nil?
           put_retention_policy(group_name, retention_in_days)
         end

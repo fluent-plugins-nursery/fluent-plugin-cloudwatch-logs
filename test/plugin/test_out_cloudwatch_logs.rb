@@ -1482,14 +1482,193 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       assert_equal(1, puts)
     end
 
+    TAG_PATTERN = /\A[\p{L}\p{Z}\p{N}_.:\/=+\-@]*\z/
+
+    def stub_tag_validation(client)
+      client.stub_responses(:create_log_group, ->(context) {
+        tags = context.params[:tags] || {}
+        if tags.any? {|k, v| k !~ TAG_PATTERN || v !~ TAG_PATTERN }
+          "InvalidParameterException"
+        else
+          {}
+        end
+      })
+    end
+
+    def run_with_tag_validation(config, records)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      stub_tag_validation(client)
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_stream_name test_stream
+        #{config}
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: "test") do
+        records.each {|record| d.feed(event_time, record) }
+      end
+      requests = client.api_requests
+      [
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params].values_at(:log_group_name, :tags) },
+        requests.select {|r| r[:operation_name] == :put_log_events }.map {|r| r[:params][:log_group_name] },
+        d.logs,
+      ]
+    end
+
     data("object value", {"team" => {"name" => "web"}})
     data("array value", {"team" => ["web", "api"]})
     data("null key", {nil => "web"})
-    def test_tags_that_are_not_scalars_still_fail_before_the_request(tags)
+    data("number", 1234)
+    data("true", true)
+    data("false", false)
+    data("string", "team=web")
+    data("empty array", [])
+    def test_tags_rejected_by_the_sdk_create_the_log_group_without_tags(tags)
       created, puts, logs = run_with_record_tags(tags)
-      assert_equal([], created)
+      assert_equal([nil], created)
+      assert_equal(1, puts)
+      assert(logs.any? {|log| log.include?("failed to create log group 'test_group' with tags, retrying without tags") }, logs.join)
+    end
+
+    def test_tags_rejected_by_the_service_do_not_block_other_log_groups
+      created, puts, logs = run_with_tag_validation(
+        "log_group_name_key group\nlog_group_aws_tags_key tags",
+        [
+          {"group" => "app-a", "tags" => {"owner" => "a,b", "cost_center" => 1234}, "message" => "message1"},
+          {"group" => "app-b", "tags" => {"team" => "web"}, "message" => "message2"},
+        ])
+      assert_equal([["app-a", {"owner" => "a,b", "cost_center" => "1234"}], ["app-a", nil], ["app-b", {"team" => "web"}]], created)
+      assert_equal(["app-a", "app-b"], puts.sort)
+      assert(logs.any? {|log| log.include?("failed to create log group 'app-a' with tags") && log.include?("a,b") }, logs.join)
+    end
+
+    def test_log_group_aws_tags_rejected_by_the_service_create_the_log_group_without_tags
+      created, puts, logs = run_with_tag_validation(
+        "log_group_name test_group\nlog_group_aws_tags {\"owner\": \"a,b\"}",
+        [{"message" => "message1"}])
+      assert_equal([["test_group", {"owner" => "a,b"}], ["test_group", nil]], created)
+      assert_equal(["test_group"], puts)
+      assert(logs.any? {|log| log.include?("failed to create log group 'test_group' with tags") }, logs.join)
+    end
+
+    def test_valid_tags_are_sent_once
+      created, puts, logs = run_with_tag_validation(
+        "log_group_name test_group\nlog_group_aws_tags_key tags",
+        [{"tags" => {"team" => "web"}, "message" => "message1"}])
+      assert_equal([["test_group", {"team" => "web"}]], created)
+      assert_equal(["test_group"], puts)
+      assert_false(logs.any? {|log| log.include?("retrying without tags") }, logs.join)
+    end
+
+    def run_with_failing_create_log_group(config)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      client.stub_responses(:create_log_group, "InvalidParameterException")
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_group_name test_group
+        log_stream_name test_stream
+        #{config}
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      assert_raise(Aws::CloudWatchLogs::Errors::InvalidParameterException) do
+        d.run(default_tag: "test") do
+          d.feed(event_time, {"tags" => {"team" => "web"}, "message" => "message1"})
+        end
+      end
+      requests = client.api_requests
+      [
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+      ]
+    end
+
+    def test_invalid_parameter_without_tags_still_fails
+      created, puts = run_with_failing_create_log_group("")
+      assert_equal([nil], created)
       assert_equal(0, puts)
-      assert(logs.any? {|log| log.include?("error_class=ArgumentError") })
+    end
+
+    data("log_group_aws_tags_key", "log_group_aws_tags_key tags")
+    data("log_group_aws_tags", "log_group_aws_tags {\"team\": \"web\"}")
+    def test_invalid_parameter_unrelated_to_tags_still_fails(config)
+      created, puts = run_with_failing_create_log_group(config)
+      assert_equal([{"team" => "web"}, nil], created)
+      assert_equal(0, puts)
+    end
+
+    def run_with_sdk_rejected_tags_and_untagged_response(response)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      client.stub_responses(:create_log_group, response)
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_group_name test_group
+        log_stream_name test_stream
+        log_group_aws_tags_key tags
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: "test") do
+        d.feed(event_time, {"tags" => {"team" => {"name" => "web"}}, "message" => "message1"})
+      end
+      requests = client.api_requests
+      [
+        d.logs,
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+      ]
+    end
+
+    data("AccessDeniedException", "AccessDeniedException")
+    data("ThrottlingException", "ThrottlingException")
+    data("InvalidParameterException", "InvalidParameterException")
+    data("NetworkingError", Seahorse::Client::NetworkingError.new(Errno::ECONNRESET.new))
+    def test_original_argument_error_is_raised_when_create_without_tags_fails(response)
+      logs, created, puts = run_with_sdk_rejected_tags_and_untagged_response(response)
+      unrecoverable = logs.select {|log| log.include?("got unrecoverable error in primary") }
+      assert_equal(1, unrecoverable.size, logs.join)
+      assert_match(/error_class=ArgumentError error="expected params\[:tags\]/, unrecoverable.first)
+      assert_false(logs.any? {|log| log.include?("failed to flush the buffer") }, logs.join)
+      assert_equal([nil], created)
+      assert_equal(0, puts)
+    end
+
+    def test_already_existing_log_group_after_tags_rejected_by_the_sdk
+      logs, created, puts = run_with_sdk_rejected_tags_and_untagged_response("ResourceAlreadyExistsException")
+      assert_false(logs.any? {|log| log.include?("unrecoverable error") }, logs.join)
+      assert_equal([nil], created)
+      assert_equal(1, puts)
     end
   end
 
