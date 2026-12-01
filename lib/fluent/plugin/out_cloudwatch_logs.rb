@@ -580,7 +580,17 @@ module Fluent::Plugin
           # the same way and is raised.
           raise if log_group_aws_tags.nil? || (log_group_aws_tags.is_a?(Hash) && log_group_aws_tags.empty?)
           log.warn "failed to create log group '#{group_name}' with tags, retrying without tags", error_class: error.class.to_s, error: error.message, tags: log_group_aws_tags
-          @logs.create_log_group(log_group_name: group_name)
+          begin
+            @logs.create_log_group(log_group_name: group_name)
+          rescue Aws::CloudWatchLogs::Errors::ResourceAlreadyExistsException
+            raise
+          rescue StandardError
+            # ArgumentError is unrecoverable for Fluentd, so only this chunk is
+            # backed up. Raise it instead of an error that would be retried and
+            # block the buffer queue.
+            raise error if error.is_a?(ArgumentError)
+            raise
+          end
         end
         unless retention_in_days.nil?
           put_retention_policy(group_name, retention_in_days)

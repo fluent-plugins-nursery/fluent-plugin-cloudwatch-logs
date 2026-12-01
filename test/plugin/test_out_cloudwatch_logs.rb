@@ -1617,6 +1617,59 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       assert_equal([{"team" => "web"}, nil], created)
       assert_equal(0, puts)
     end
+
+    def run_with_sdk_rejected_tags_and_untagged_response(response)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: true,
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test_id", "test_key"),
+      )
+      client.stub_responses(:create_log_group, response)
+      d = create_driver(<<-EOC)
+        @type cloudwatch_logs
+        region us-east-1
+        aws_key_id test_id
+        aws_sec_key test_key
+        auto_create_stream true
+        log_group_name test_group
+        log_stream_name test_stream
+        log_group_aws_tags_key tags
+        <buffer>
+          disable_chunk_backup true
+        </buffer>
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+      d.run(default_tag: "test") do
+        d.feed(event_time, {"tags" => {"team" => {"name" => "web"}}, "message" => "message1"})
+      end
+      requests = client.api_requests
+      [
+        d.logs,
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+      ]
+    end
+
+    data("AccessDeniedException", "AccessDeniedException")
+    data("ThrottlingException", "ThrottlingException")
+    data("InvalidParameterException", "InvalidParameterException")
+    data("NetworkingError", Seahorse::Client::NetworkingError.new(Errno::ECONNRESET.new))
+    def test_original_argument_error_is_raised_when_create_without_tags_fails(response)
+      logs, created, puts = run_with_sdk_rejected_tags_and_untagged_response(response)
+      unrecoverable = logs.select {|log| log.include?("got unrecoverable error in primary") }
+      assert_equal(1, unrecoverable.size, logs.join)
+      assert_match(/error_class=ArgumentError error="expected params\[:tags\]/, unrecoverable.first)
+      assert_false(logs.any? {|log| log.include?("failed to flush the buffer") }, logs.join)
+      assert_equal([nil], created)
+      assert_equal(0, puts)
+    end
+
+    def test_already_existing_log_group_after_tags_rejected_by_the_sdk
+      logs, created, puts = run_with_sdk_rejected_tags_and_untagged_response("ResourceAlreadyExistsException")
+      assert_false(logs.any? {|log| log.include?("unrecoverable error") }, logs.join)
+      assert_equal([nil], created)
+      assert_equal(1, puts)
+    end
   end
 
   private
