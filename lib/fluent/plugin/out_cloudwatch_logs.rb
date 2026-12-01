@@ -574,10 +574,12 @@ module Fluent::Plugin
         begin
           @logs.create_log_group(log_group_name: group_name, tags: log_group_aws_tags)
         rescue Aws::CloudWatchLogs::Errors::InvalidParameterException, ArgumentError => error
-          # Tags that CloudWatch Logs or the SDK rejects would otherwise fail
-          # the chunk on every retry and block the buffer queue behind it.
-          raise if log_group_aws_tags.nil? || log_group_aws_tags.empty?
-          log.warn "failed to create log group '#{group_name}' with tags, so creating it without tags", error: error.message, tags: log_group_aws_tags
+          # The tags may be what the service or the SDK rejects, and a chunk
+          # that keeps failing blocks the buffer queue behind it. The error may
+          # also be unrelated to the tags, in which case the call below fails
+          # the same way and is raised.
+          raise if log_group_aws_tags.nil? || (log_group_aws_tags.is_a?(Hash) && log_group_aws_tags.empty?)
+          log.warn "failed to create log group '#{group_name}' with tags, retrying without tags", error_class: error.class.to_s, error: error.message, tags: log_group_aws_tags
           @logs.create_log_group(log_group_name: group_name)
         end
         unless retention_in_days.nil?

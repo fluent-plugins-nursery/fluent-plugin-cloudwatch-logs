@@ -1529,11 +1529,16 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
     data("object value", {"team" => {"name" => "web"}})
     data("array value", {"team" => ["web", "api"]})
     data("null key", {nil => "web"})
+    data("number", 1234)
+    data("true", true)
+    data("false", false)
+    data("string", "team=web")
+    data("empty array", [])
     def test_tags_rejected_by_the_sdk_create_the_log_group_without_tags(tags)
       created, puts, logs = run_with_record_tags(tags)
       assert_equal([nil], created)
       assert_equal(1, puts)
-      assert(logs.any? {|log| log.include?("failed to create log group 'test_group' with tags, so creating it without tags") }, logs.join)
+      assert(logs.any? {|log| log.include?("failed to create log group 'test_group' with tags, retrying without tags") }, logs.join)
     end
 
     def test_tags_rejected_by_the_service_do_not_block_other_log_groups
@@ -1563,10 +1568,10 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
         [{"tags" => {"team" => "web"}, "message" => "message1"}])
       assert_equal([["test_group", {"team" => "web"}]], created)
       assert_equal(["test_group"], puts)
-      assert_false(logs.any? {|log| log.include?("so creating it without tags") }, logs.join)
+      assert_false(logs.any? {|log| log.include?("retrying without tags") }, logs.join)
     end
 
-    def test_invalid_parameter_without_tags_still_fails
+    def run_with_failing_create_log_group(config)
       client = Aws::CloudWatchLogs::Client.new(
         stub_responses: true,
         region: "us-east-1",
@@ -1581,6 +1586,7 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
         auto_create_stream true
         log_group_name test_group
         log_stream_name test_stream
+        #{config}
         <buffer>
           disable_chunk_backup true
         </buffer>
@@ -1588,10 +1594,28 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       d.instance.instance_variable_set(:@logs, client)
       assert_raise(Aws::CloudWatchLogs::Errors::InvalidParameterException) do
         d.run(default_tag: "test") do
-          d.feed(event_time, {"message" => "message1"})
+          d.feed(event_time, {"tags" => {"team" => "web"}, "message" => "message1"})
         end
       end
-      assert_equal(0, client.api_requests.count {|r| r[:operation_name] == :put_log_events })
+      requests = client.api_requests
+      [
+        requests.select {|r| r[:operation_name] == :create_log_group }.map {|r| r[:params][:tags] },
+        requests.count {|r| r[:operation_name] == :put_log_events },
+      ]
+    end
+
+    def test_invalid_parameter_without_tags_still_fails
+      created, puts = run_with_failing_create_log_group("")
+      assert_equal([nil], created)
+      assert_equal(0, puts)
+    end
+
+    data("log_group_aws_tags_key", "log_group_aws_tags_key tags")
+    data("log_group_aws_tags", "log_group_aws_tags {\"team\": \"web\"}")
+    def test_invalid_parameter_unrelated_to_tags_still_fails(config)
+      created, puts = run_with_failing_create_log_group(config)
+      assert_equal([{"team" => "web"}, nil], created)
+      assert_equal(0, puts)
     end
   end
 
