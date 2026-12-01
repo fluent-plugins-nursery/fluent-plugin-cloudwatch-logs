@@ -584,12 +584,13 @@ module Fluent::Plugin
             @logs.create_log_group(log_group_name: group_name)
           rescue Aws::CloudWatchLogs::Errors::ResourceAlreadyExistsException
             raise
-          rescue StandardError
+          rescue StandardError => untagged_error
+            raise unless error.is_a?(ArgumentError)
+            log.warn "failed to create log group '#{group_name}' without tags", error_class: untagged_error.class.to_s, error: untagged_error.message
             # ArgumentError is unrecoverable for Fluentd, so only this chunk is
             # backed up. Raise it instead of an error that would be retried and
             # block the buffer queue.
-            raise error if error.is_a?(ArgumentError)
-            raise
+            raise error
           end
         end
         unless retention_in_days.nil?
