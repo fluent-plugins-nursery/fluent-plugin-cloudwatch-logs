@@ -195,8 +195,8 @@ Fetch sample log from CloudWatch Logs:
 * `include_time_key`: include time key as part of the log entry (defaults to UTC)
 * `json_handler`: name of the library to be used to handle JSON data. For now, supported libraries are `json` (default) and `yajl`.
 * `localtime`: use localtime timezone for `include_time_key` output (overrides UTC default)
-* `log_group_aws_tags`: set a hash with keys and values to tag the log group resource. If creating the log group with the tags fails, a warning is logged and the log group is created without tags. It stays untagged because the log group is created only once
-* `log_group_aws_tags_key`: use specified field of records as AWS tags for the log group. If creating the log group with the tags fails, a warning is logged and the log group is created without tags. It stays untagged because the log group is created only once
+* `log_group_aws_tags`: set a hash with keys and values to tag the log group resource. If creating the log group with the tags fails with `InvalidParameterException` or `ArgumentError`, a warning is logged and the plugin tries to create the log group without tags. It stays untagged because the log group is created only once
+* `log_group_aws_tags_key`: use specified field of records as AWS tags for the log group. If creating the log group with the tags fails with `InvalidParameterException` or `ArgumentError`, a warning is logged and the plugin tries to create the log group without tags. It stays untagged because the log group is created only once
 * `log_group_name`: name of log group to store logs
 * `log_group_name_key`: use specified field of records as log group name
 * `log_rejected_request`: output `rejected_log_events_info` request log. (defaults to false)
