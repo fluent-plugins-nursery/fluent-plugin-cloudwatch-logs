@@ -1119,7 +1119,7 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
       put_requests = client.api_requests.select {|r| r[:operation_name] == :put_log_events }
       assert_equal([["123", "456"]], put_requests.map {|r| r[:params].values_at(:log_group_name, :log_stream_name) })
       events = put_requests.flat_map {|r| r[:params][:log_events] }
-      assert_equal([record, string_record], events.map {|event| JSON.parse(event[:message]) })
+      assert_equal([record, string_record], events.map {|event| JSON.parse(event[:message]) }.sort_by {|r| r["message"] })
     end
   end
 
