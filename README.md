@@ -302,6 +302,8 @@ Please refer to [the PutRetentionPolicy column in documentation](https://docs.aw
 900 seconds (15 minutes) to 43200 seconds (12 hours). By default, the value
 is set to 3600 seconds (1 hour). (default `nil`)
 
+When an output buffer is full and `overflow_action` is `throw_exception`, `in_cloudwatch_logs` waits and emits the rejected event again. For a `GetLogEvents` request that already has a next token (or a time range), the next token is stored only after the events are emitted. If the plugin stops while it waits, that token is not stored, so with a persistent `<storage>` those events are read again at the next start. For a request with no token and no time range (the newest page), the next token is stored before the emit, as before; a stop while that first page is rejected can still lose the rejected events of that page, and a persistent `<storage>` is required for any of this to survive a restart.
+
 ## Test
 
 Set credentials:
