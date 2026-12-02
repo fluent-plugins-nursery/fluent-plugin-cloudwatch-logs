@@ -302,7 +302,11 @@ Please refer to [the PutRetentionPolicy column in documentation](https://docs.aw
 900 seconds (15 minutes) to 43200 seconds (12 hours). By default, the value
 is set to 3600 seconds (1 hour). (default `nil`)
 
-When an output buffer is full and `overflow_action` is `throw_exception`, `in_cloudwatch_logs` waits and emits the rejected event again. For a `GetLogEvents` request that already has a next token (or a time range), the next token is stored only after the events are emitted. If the plugin stops while it waits, that token is not stored, so with a persistent `<storage>` those events are read again at the next start. For a request with no token and no time range (the newest page), the next token is stored before the emit, as before; a stop while that first page is rejected can still lose the rejected events of that page, and a persistent `<storage>` is required for any of this to survive a restart.
+When a full output buffer raises `BufferOverflowError` back to `in_cloudwatch_logs`, for example with the default `overflow_action throw_exception`, the source waits about one second and emits the rejected record again, until the buffer accepts it. While it waits, this source does not read any log group or log stream. Each retry runs the filters again. With `copy`, a store that already accepted the record can receive it again. If Fluentd sends the error to `<label @ERROR>`, the source does not emit the record again.
+
+For a request with a token, `start_time`, or `end_time`, the source stores the next token after it emits the records of the response. If the source stops while it waits, it keeps the previous token. At the next start, it reads from the saved token or from the configured time range again, so records that were already emitted can be read again. For a request with no token and neither time setting, the source stores the next token before it emits the records. If the source stops while it waits on that response, the rejected record and the rest of that response can be lost.
+
+To keep the tokens across restarts with the default `local` storage, set `path` in `<storage>`, or set `root_dir` in `<system>` and `@id` in this `<source>`. Otherwise the tokens are kept only in memory. The file is saved at intervals and at a normal shutdown. Set `persistent true` to save each token as soon as it is stored. `persistent true` needs one of these locations.
 
 ## Test
 

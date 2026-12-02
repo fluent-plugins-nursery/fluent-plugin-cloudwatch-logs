@@ -891,8 +891,8 @@ class CloudwatchLogsInputTest < Test::Unit::TestCase
     test "emit a fresh deep copy when a full output buffer rejects an event that a filter changes in place" do
       time_ms = (Time.now.to_f * 1000).floor
       cloudwatch_logs_events = [
-        { timestamp: time_ms, message: { payload: { id: 1, text: "x" * 20 }.to_json }.to_json, ingestion_time: time_ms },
-        { timestamp: time_ms, message: { payload: { id: 2, text: "y" * 20 }.to_json }.to_json, ingestion_time: time_ms },
+        { timestamp: time_ms, message: { wrap: { payload: { id: 1, text: "x" * 20 }.to_json } }.to_json, ingestion_time: time_ms },
+        { timestamp: time_ms, message: { wrap: { payload: { id: 2, text: "y" * 20 }.to_json } }.to_json, ingestion_time: time_ms },
       ]
       @client.stub_responses(:get_log_events, ->(context) {
         case context.params[:next_token]
@@ -910,9 +910,9 @@ class CloudwatchLogsInputTest < Test::Unit::TestCase
       original_emit = router.method(:emit)
       rejected = false
       stub(router).emit do |tag, time, record|
-        # Mimic filter_parser with key_name payload / remove_key_name_field true /
+        # Mimic filter_parser with key_name $.wrap.payload / remove_key_name_field true /
         # reserve_data true: parse the nested JSON and delete the field.
-        payload = record.delete("payload")
+        payload = record["wrap"].delete("payload")
         raise "payload does not exist" unless payload
         record.merge!(JSON.parse(payload))
         if record["id"] == 1 && !rejected

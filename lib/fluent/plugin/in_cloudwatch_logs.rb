@@ -348,9 +348,28 @@ module Fluent::Plugin
     end
 
     # Nested values need their own copies: a shallow Hash#dup still shares
-    # nested Hashes and Strings that filters may change in place.
-    def deep_copy_record(record)
-      Marshal.load(Marshal.dump(record))
+    # nested Hashes and Strings that filters may change in place. Hashes,
+    # Arrays, Strings and Times are copied; other values are shared. Hash#dup
+    # keeps the class, default value and default proc, and an object that
+    # appears twice in a record is copied once.
+    def deep_copy_record(value, copies = {}.compare_by_identity)
+      return copies[value] if copies.key?(value)
+
+      case value
+      when Hash
+        copy = copies[value] = value.dup
+        if !value.default_proc && !value.default.nil?
+          copy.default = deep_copy_record(value.default, copies)
+        end
+        copy.transform_values! {|v| deep_copy_record(v, copies) }
+      when Array
+        copy = copies[value] = value.dup
+        copy.map! {|v| deep_copy_record(v, copies) }
+      when String, Time
+        copies[value] = value.dup
+      else
+        value
+      end
     end
 
     def get_events(log_group_name, log_stream_name)
