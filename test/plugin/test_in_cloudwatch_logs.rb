@@ -2,6 +2,7 @@ require 'test_helper'
 require 'fluent/test/driver/input'
 require 'fluent/test/helpers'
 require 'date'
+require 'tmpdir'
 require 'fluent/plugin/in_cloudwatch_logs'
 require 'ostruct'
 
@@ -838,6 +839,275 @@ class CloudwatchLogsInputTest < Test::Unit::TestCase
       assert_equal([], d.error_events)
       assert(d.logs.any? {|log| log.include?("failed to emit an event") && log.include?("raised by the output") })
       assert(d.logs.none? {|log| log.include?("Invalid JSON") })
+    end
+
+    test "emit an event again that a full output buffer rejects, and store the next token after it" do
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = [
+        { timestamp: time_ms, message: { cloudwatch: "logs1" }.to_json, ingestion_time: time_ms },
+        { timestamp: time_ms, message: { cloudwatch: "logs2" }.to_json, ingestion_time: time_ms },
+      ]
+      requested_tokens = []
+      @client.stub_responses(:get_log_events, ->(context) {
+        requested_tokens << context.params[:next_token]
+        case context.params[:next_token]
+        when "T0"
+          { events: cloudwatch_logs_events, next_forward_token: "token1" }
+        when "token1"
+          { events: [], next_forward_token: "token1" }
+        else
+          { events: [], next_forward_token: "token0" }
+        end
+      })
+
+      d = create_driver(default_config)
+      storage = d.instance.instance_variable_get(:@next_token_storage)
+      token_key = d.instance.state_key_for(log_stream_name)
+      storage.put(token_key, "T0")
+      router = d.instance.router
+      original_emit = router.method(:emit)
+      rejected = false
+      token_when_rejected = :not_rejected
+      stub(router).emit do |tag, time, record|
+        if record["cloudwatch"] == "logs1" && !rejected
+          rejected = true
+          token_when_rejected = storage.get(token_key)
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        end
+        original_emit.call(tag, time, record)
+      end
+      d.run(timeout: 10) do
+        deadline = Time.now + 5
+        sleep 0.1 until requested_tokens.size >= 2 || Time.now > deadline
+      end
+
+      assert_equal(["logs1", "logs2"], d.events.map {|_tag, _time, record| record["cloudwatch"] })
+      assert_equal("T0", token_when_rejected)
+      assert_equal(["T0", "token1"], requested_tokens.first(2))
+      assert(d.logs.any? {|log| log.include?("buffer overflow") })
+      assert(d.logs.none? {|log| log.include?("failed to emit an event") })
+    end
+
+    test "emit a fresh deep copy when a full output buffer rejects an event that a filter changes in place" do
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = [
+        { timestamp: time_ms, message: { wrap: { payload: { id: 1, text: "x" * 20 }.to_json } }.to_json, ingestion_time: time_ms },
+        { timestamp: time_ms, message: { wrap: { payload: { id: 2, text: "y" * 20 }.to_json } }.to_json, ingestion_time: time_ms },
+      ]
+      @client.stub_responses(:get_log_events, ->(context) {
+        case context.params[:next_token]
+        when "T0"
+          { events: cloudwatch_logs_events, next_forward_token: "token1" }
+        else
+          { events: [], next_forward_token: context.params[:next_token] || "token0" }
+        end
+      })
+
+      d = create_driver(default_config)
+      storage = d.instance.instance_variable_get(:@next_token_storage)
+      storage.put(d.instance.state_key_for(log_stream_name), "T0")
+      router = d.instance.router
+      original_emit = router.method(:emit)
+      rejected = false
+      stub(router).emit do |tag, time, record|
+        # Mimic filter_parser with key_name $.wrap.payload / remove_key_name_field true /
+        # reserve_data true: parse the nested JSON and delete the field.
+        payload = record["wrap"].delete("payload")
+        raise "payload does not exist" unless payload
+        record.merge!(JSON.parse(payload))
+        if record["id"] == 1 && !rejected
+          rejected = true
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        end
+        original_emit.call(tag, time, record)
+      end
+      d.run(timeout: 10) do
+        deadline = Time.now + 5
+        sleep 0.1 until d.events.size >= 2 || Time.now > deadline
+      end
+
+      assert_equal([1, 2], d.events.map {|_tag, _time, record| record["id"] })
+      assert(d.logs.any? {|log| log.include?("buffer overflow") })
+      assert(d.logs.none? {|log| log.include?("failed to emit an event") })
+      assert(d.logs.none? {|log| log.include?("payload does not exist") })
+    end
+
+    test "keep the storage key when a filter changes metadata log_stream_name in place" do
+      time_ms = (Time.now.to_f * 1000).floor
+      stream = "streamA"
+      cloudwatch_logs_events = [
+        { timestamp: time_ms, message: { cloudwatch: "logs1" }.to_json, ingestion_time: time_ms },
+      ]
+      log_stream = Aws::CloudWatchLogs::Types::LogStream.new(log_stream_name: stream)
+      @client.stub_responses(:describe_log_streams, { log_streams: [log_stream], next_token: nil })
+      @client.stub_responses(:get_log_events, ->(context) {
+        case context.params[:next_token]
+        when "T0"
+          { events: cloudwatch_logs_events, next_forward_token: "token1" }
+        else
+          { events: [], next_forward_token: context.params[:next_token] || "token0" }
+        end
+      })
+
+      d = create_driver(<<-EOC)
+        tag test
+        @type cloudwatch_logs
+        log_group_name #{log_group_name}
+        log_stream_name stream
+        use_log_stream_name_prefix true
+        include_metadata true
+        fetch_interval 1
+        #{aws_key_id}
+        #{aws_sec_key}
+        #{region}
+        #{endpoint}
+      EOC
+      storage = d.instance.instance_variable_get(:@next_token_storage)
+      token_key = d.instance.state_key_for(stream)
+      storage.put(token_key, "T0")
+      router = d.instance.router
+      original_emit = router.method(:emit)
+      stub(router).emit do |tag, time, record|
+        record["metadata"]["log_stream_name"].upcase!
+        original_emit.call(tag, time, record)
+      end
+      d.run(timeout: 10) do
+        deadline = Time.now + 5
+        sleep 0.1 until storage.get(token_key) == "token1" || Time.now > deadline
+      end
+
+      assert_equal(["logs1"], d.events.map {|_tag, _time, record| record["cloudwatch"] })
+      assert_equal("STREAMA", d.events[0][2]["metadata"]["log_stream_name"])
+      assert_equal("token1", storage.get(token_key))
+      assert_nil(storage.get(d.instance.state_key_for("STREAMA")))
+    end
+
+    test "read the events again after a restart when the plugin stops while an output buffer is full" do
+      time_ms = (Time.now.to_f * 1000).floor
+      cloudwatch_logs_events = [
+        { timestamp: time_ms, message: { cloudwatch: "logs1" }.to_json, ingestion_time: time_ms },
+      ]
+      requested_tokens = []
+      @client.stub_responses(:get_log_events, ->(context) {
+        requested_tokens << context.params[:next_token]
+        case context.params[:next_token]
+        when "T0"
+          { events: cloudwatch_logs_events, next_forward_token: "token1" }
+        when "token1"
+          { events: [], next_forward_token: "token1" }
+        else
+          { events: [], next_forward_token: "token0" }
+        end
+      })
+
+      Dir.mktmpdir do |dir|
+        path = "#{dir}/next_tokens.json"
+        config = default_config + <<-EOC
+          <storage>
+            @type local
+            persistent true
+            path #{path}
+          </storage>
+        EOC
+
+        d = create_driver(config)
+        token_key = d.instance.state_key_for(log_stream_name)
+        storage = d.instance.instance_variable_get(:@next_token_storage)
+        storage.put(token_key, "T0")
+        rejections = Queue.new
+        stub(d.instance.router).emit do |_tag, _time, _record|
+          rejections.push(:rejected)
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        end
+        d.run(timeout: 10) do
+          rejections.pop
+          # Fluentd stops every plugin before it shuts any of them down.
+          d.instance.stop
+          # If the runner retries after stop, let it go back to its wait.
+          begin
+            rejections.pop(timeout: 2)
+          rescue ThreadError
+            # Timed out: the runner did not retry after stop.
+          end
+          sleep 0.2
+        end
+        assert_equal([], d.events)
+        assert_equal(["T0"], requested_tokens)
+        assert_equal("T0", JSON.parse(File.read(path))[token_key])
+
+        stub(Aws::CloudWatchLogs::Client).new(anything) { @client }
+        d = create_driver(config)
+        d.run(expect_emits: 1, timeout: 5)
+        assert_equal(["logs1"], d.events.map {|_tag, _time, record| record["cloudwatch"] })
+        assert_equal(["T0", "T0"], requested_tokens.first(2))
+      end
+    end
+
+    test "store the next token before emit when the request has no token, so a restart continues after that page" do
+      time_ms = (Time.now.to_f * 1000).floor
+      first_page = (1..4).map {|i|
+        { timestamp: time_ms, message: { id: i }.to_json, ingestion_time: time_ms }
+      }
+      after_token1 = (5..9).map {|i|
+        { timestamp: time_ms, message: { id: i }.to_json, ingestion_time: time_ms }
+      }
+      newest_after_gap = (8..9).map {|i|
+        { timestamp: time_ms, message: { id: i }.to_json, ingestion_time: time_ms }
+      }
+      requested_tokens = []
+      @client.stub_responses(:get_log_events, ->(context) {
+        requested_tokens << context.params[:next_token]
+        case context.params[:next_token]
+        when nil
+          if requested_tokens.count(nil) == 1
+            { events: first_page, next_forward_token: "token1" }
+          else
+            { events: newest_after_gap, next_forward_token: "token_newest" }
+          end
+        when "token1"
+          { events: after_token1, next_forward_token: "token2" }
+        else
+          { events: [], next_forward_token: context.params[:next_token] }
+        end
+      })
+
+      Dir.mktmpdir do |dir|
+        path = "#{dir}/next_tokens.json"
+        config = default_config + <<-EOC
+          <storage>
+            @type local
+            persistent true
+            path #{path}
+          </storage>
+        EOC
+
+        d = create_driver(config)
+        token_key = d.instance.state_key_for(log_stream_name)
+        rejections = Queue.new
+        stub(d.instance.router).emit do |_tag, _time, _record|
+          rejections.push(:rejected)
+          raise Fluent::Plugin::Buffer::BufferOverflowError, "buffer space has too many data"
+        end
+        d.run(timeout: 10) do
+          rejections.pop
+          d.instance.stop
+          begin
+            rejections.pop(timeout: 2)
+          rescue ThreadError
+          end
+          sleep 0.2
+        end
+        assert_equal("token1", JSON.parse(File.read(path))[token_key])
+
+        stub(Aws::CloudWatchLogs::Client).new(anything) { @client }
+        d = create_driver(config)
+        d.run(timeout: 10) do
+          deadline = Time.now + 5
+          sleep 0.1 until d.events.size >= 5 || Time.now > deadline
+        end
+        assert_equal((5..9).to_a, d.events.map {|_tag, _time, record| record["id"] })
+        assert_equal([nil, "token1"], requested_tokens.first(2))
+      end
     end
 
     data("plain", "")

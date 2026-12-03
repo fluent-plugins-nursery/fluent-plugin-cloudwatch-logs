@@ -2,6 +2,7 @@ require 'date'
 require 'time'
 require 'fluent/plugin/input'
 require 'fluent/plugin/parser'
+require 'fluent/plugin/buffer'
 
 module Fluent::Plugin
   class CloudwatchLogsInput < Input
@@ -10,6 +11,9 @@ module Fluent::Plugin
     helpers :parser, :thread, :compat_parameters, :storage
 
     DEFAULT_STORAGE_TYPE = 'local'
+
+    # Raised when the plugin stops while it waits for room in an output buffer.
+    class EmitInterrupted < StandardError; end
 
     config_param :aws_key_id, :string, default: nil, secret: true
     config_param :aws_sec_key, :string, default: nil, secret: true
@@ -137,6 +141,15 @@ module Fluent::Plugin
       end
     end
 
+    # Fluentd calls stop on every plugin before it shuts any of them down.
+    # Mark finished here so a BufferOverflowError wait does not retry after
+    # stop (and so EmitInterrupted leaves the fetch loop before other streams
+    # are read while the router is being cleared).
+    def stop
+      @finished = true
+      super
+    end
+
     def shutdown
       @finished = true
       super
@@ -185,26 +198,50 @@ module Fluent::Plugin
         if Time.now > @next_fetch_time
           @next_fetch_time += @fetch_interval
 
-          if @use_log_group_name_prefix
-            log_group_names = describe_log_groups(@log_group_name).map{|log_group|
-              log_group.log_group_name
-            }
-          else
-            log_group_names = [@log_group_name]
-          end
-          log_group_names.each do |log_group_name|
-            if @use_log_stream_name_prefix || @use_todays_log_stream
-              log_stream_name_prefix = @use_todays_log_stream ? get_todays_date : @log_stream_name
-              begin
-                log_streams = describe_log_streams(log_stream_name_prefix, nil, nil, log_group_name)
-                log_streams.concat(describe_log_streams(get_yesterdays_date, nil, nil, log_group_name)) if @use_todays_log_stream
-                log_streams.each do |log_stream|
-                  log_stream_name = log_stream.log_stream_name
-                  events = get_events(log_group_name, log_stream_name)
+          begin
+            if @use_log_group_name_prefix
+              log_group_names = describe_log_groups(@log_group_name).map{|log_group|
+                log_group.log_group_name
+              }
+            else
+              log_group_names = [@log_group_name]
+            end
+            log_group_names.each do |log_group_name|
+              if @use_log_stream_name_prefix || @use_todays_log_stream
+                log_stream_name_prefix = @use_todays_log_stream ? get_todays_date : @log_stream_name
+                begin
+                  log_streams = describe_log_streams(log_stream_name_prefix, nil, nil, log_group_name)
+                  log_streams.concat(describe_log_streams(get_yesterdays_date, nil, nil, log_group_name)) if @use_todays_log_stream
+                  log_streams.each do |log_stream|
+                    log_stream_name = log_stream.log_stream_name
+                    get_events(log_group_name, log_stream_name) do |events|
+                      metadata = if @include_metadata
+                                   {
+                                     # Dup the names so a filter that changes them
+                                     # in place does not change the storage key.
+                                     "log_stream_name" => log_stream_name.dup,
+                                     "log_group_name" => log_group_name.dup
+                                   }
+                                 else
+                                   {}
+                                 end
+                      events.each do |event|
+                        emit(log_group_name, log_stream_name, event, metadata)
+                      end
+                    end
+                  end
+                rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException
+                  log.warn "'#{@log_stream_name}' prefixed log stream(s) are not found"
+                  next
+                end
+              else
+                get_events(log_group_name, @log_stream_name) do |events|
                   metadata = if @include_metadata
                                {
-                                 "log_stream_name" => log_stream_name,
-                                 "log_group_name" => log_group_name
+                                 # Dup the names so a filter that changes them
+                                 # in place does not change the storage key.
+                                 "log_stream_name" => @log_stream_name.dup,
+                                 "log_group_name" => log_group_name.dup
                                }
                              else
                                {}
@@ -213,24 +250,11 @@ module Fluent::Plugin
                     emit(log_group_name, log_stream_name, event, metadata)
                   end
                 end
-              rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException
-                log.warn "'#{@log_stream_name}' prefixed log stream(s) are not found"
-                next
-              end
-            else
-              events = get_events(log_group_name, @log_stream_name)
-              metadata = if @include_metadata
-                           {
-                             "log_stream_name" => @log_stream_name,
-                             "log_group_name" => log_group_name
-                           }
-                         else
-                           {}
-                         end
-              events.each do |event|
-                emit(log_group_name, log_stream_name, event, metadata)
               end
             end
+          rescue EmitInterrupted
+            log.warn "stopped before emitting all events of the response. The next token for a request that already had a token or a time range is not stored, so a persistent <storage> reads those events again at the next start."
+            break
           end
         end
         sleep 1
@@ -301,14 +325,55 @@ module Fluent::Plugin
     # Without <label @ERROR>, Fluentd raises the error of an output back to
     # the input. Log it and go on with the next event, as in_syslog does,
     # instead of ending the runner thread and the whole worker.
+    #
+    # An event that a full buffer rejects (BufferOverflowError) is not skipped.
+    # Wait for room in the buffer and emit a fresh deep copy again, so that
+    # the event is not lost, filters do not see a record they already changed,
+    # and the events after it keep their order. When <parse> yields several
+    # records from one message, each record is emitted on its own, so only
+    # the rejected record is retried.
     def emit_record(time, record)
-      router.emit(@tag, time, record)
+      router.emit(@tag, time, deep_copy_record(record))
+    rescue Fluent::Plugin::Buffer::BufferOverflowError => error
+      raise EmitInterrupted if @finished
+
+      log.warn "buffer overflow while emitting an event. Waiting 1 second to emit it again.", error: error, tag: @tag
+      sleep 1
+      # Fluentd may call stop/shutdown while we wait. Check again before
+      # retry so a late emit does not store a token after the plugin stops.
+      raise EmitInterrupted if @finished
+      retry
     rescue => error
       log.error "failed to emit an event", error: error, tag: @tag
     end
 
+    # Nested values need their own copies: a shallow Hash#dup still shares
+    # nested Hashes and Strings that filters may change in place. Hashes,
+    # Arrays, Strings and Times are copied; other values are shared. Hash#dup
+    # keeps the class, default value and default proc, and an object that
+    # appears twice in a record is copied once.
+    def deep_copy_record(value, copies = {}.compare_by_identity)
+      return copies[value] if copies.key?(value)
+
+      case value
+      when Hash
+        copy = copies[value] = value.dup
+        if !value.default_proc && !value.default.nil?
+          copy.default = deep_copy_record(value.default, copies)
+        end
+        copy.transform_values! {|v| deep_copy_record(v, copies) }
+      when Array
+        copy = copies[value] = value.dup
+        copy.map! {|v| deep_copy_record(v, copies) }
+      when String, Time
+        copies[value] = value.dup
+      else
+        value
+      end
+    end
+
     def get_events(log_group_name, log_stream_name)
-      throttling_handler('get_log_events') do
+      log_next_token, response = throttling_handler('get_log_events') do
         request = {
           log_group_name: log_group_name,
           log_stream_name: log_stream_name
@@ -322,7 +387,30 @@ module Fluent::Plugin
         end
         request[:next_token] = log_next_token if !log_next_token.nil? && !log_next_token.empty?
         request[:start_from_head] = true if read_from_head?(log_next_token)
-        response = @logs.get_log_events(request)
+        [log_next_token, @logs.get_log_events(request)]
+      end
+
+      # Without a prior token or time range, GetLogEvents returns the newest
+      # events. Store that page's next token before emit (as before), so a
+      # restart continues after this page instead of asking for the newest
+      # events again and skipping what arrived in between. The rejected part
+      # of this first page can still be lost on a stop, as on master.
+      #
+      # With a token or a time range, store the next token only after the
+      # events are emitted, so a stop while the buffer is full does not skip
+      # the events that were not emitted.
+      store_token_before_emit = !read_from_head?(log_next_token)
+      if store_token_before_emit && valid_next_token(log_next_token, response.next_forward_token)
+        if @use_log_group_name_prefix
+          store_next_token(response.next_forward_token, log_stream_name, log_group_name)
+        else
+          store_next_token(response.next_forward_token, log_stream_name)
+        end
+      end
+
+      yield response.events
+
+      unless store_token_before_emit
         if valid_next_token(log_next_token, response.next_forward_token)
           if @use_log_group_name_prefix
             store_next_token(response.next_forward_token, log_stream_name, log_group_name)
@@ -330,8 +418,6 @@ module Fluent::Plugin
             store_next_token(response.next_forward_token, log_stream_name)
           end
         end
-
-        response.events
       end
     end
 
