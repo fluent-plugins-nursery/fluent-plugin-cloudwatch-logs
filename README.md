@@ -291,8 +291,8 @@ Please refer to [the PutRetentionPolicy column in documentation](https://docs.aw
 * `end_time`: specify ending time range for obtaining logs. (default: `nil`)
 * `time_range_format`: specify time format for time range. (default: `%Y-%m-%d %H:%M:%S`)
 * `format`: specify CloudWatchLogs' log format. (default `nil`)
-* `<parse>`: specify parser plugin configuration. see also: https://docs.fluentd.org/v/1.0/parser#how-to-use
-* `<storage>`: specify storage plugin configuration. see also: https://docs.fluentd.org/v/1.0/storage#how-to-use
+* `<parse>`: specify parser plugin configuration. see also: https://docs.fluentd.org/configuration/parse-section
+* `<storage>`: specify storage plugin configuration. see also: https://docs.fluentd.org/configuration/storage-section
 * `<web_identity_credentials>`: For EKS authentication.
   * `role_arn`: The Amazon Resource Name (ARN) of the role to assume. This parameter is required when using `<web_identity_credentials>`.
   * `role_session_name`: An identifier for the assumed role session.  This parameter is required when using `<web_identity_credentials>`.
