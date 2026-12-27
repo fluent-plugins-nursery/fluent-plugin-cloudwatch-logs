@@ -1672,6 +1672,38 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
     end
   end
 
+  sub_test_case "log group created by another worker after the existence check" do
+    data("log stream found", [{log_stream_name: "stream"}])
+    data("log stream created after its check too", [])
+    def test_events_are_sent(log_streams)
+      client = Aws::CloudWatchLogs::Client.new(
+        stub_responses: {
+          create_log_group: "ResourceAlreadyExistsException",
+          create_log_stream: "ResourceAlreadyExistsException",
+          describe_log_streams: {log_streams: log_streams},
+        },
+        region: "us-east-1",
+        credentials: Aws::Credentials.new("test", "test"),
+      )
+      d = create_driver(<<-EOC)
+        region us-east-1
+        aws_key_id test
+        aws_sec_key test
+        log_group_name group
+        log_stream_name stream
+        auto_create_stream true
+      EOC
+      d.instance.instance_variable_set(:@logs, client)
+
+      d.run(default_tag: "test") do
+        d.feed(event_time, {"message" => "message1"})
+      end
+
+      puts = client.api_requests.select {|r| r[:operation_name] == :put_log_events }.map {|r| r[:params] }
+      assert_equal([["group", "stream", 1]], puts.map {|r| [r[:log_group_name], r[:log_stream_name], r[:log_events].size] })
+    end
+  end
+
   private
   def default_config
     <<-EOC

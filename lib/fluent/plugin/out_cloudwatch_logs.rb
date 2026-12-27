@@ -599,6 +599,7 @@ module Fluent::Plugin
         @sequence_tokens[group_name] = {}
       rescue Aws::CloudWatchLogs::Errors::ResourceAlreadyExistsException
         log.debug "Log group '#{group_name}' already exists"
+        @sequence_tokens[group_name] ||= {}
       end
     end
 
