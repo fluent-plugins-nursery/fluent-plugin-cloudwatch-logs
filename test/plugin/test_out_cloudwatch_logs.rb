@@ -1701,6 +1701,7 @@ class CloudwatchLogsOutputTest < Test::Unit::TestCase
 
       puts = client.api_requests.select {|r| r[:operation_name] == :put_log_events }.map {|r| r[:params] }
       assert_equal([["group", "stream", 1]], puts.map {|r| [r[:log_group_name], r[:log_stream_name], r[:log_events].size] })
+      assert_equal(log_streams.empty? ? 1 : 0, client.api_requests.count {|r| r[:operation_name] == :create_log_stream })
     end
   end
 
